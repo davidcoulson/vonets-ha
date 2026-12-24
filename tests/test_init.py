@@ -5,7 +5,9 @@ from unittest.mock import patch
 import aiohttp
 import pytest
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.loader import DATA_INTEGRATIONS, async_get_integration
 
 from custom_components.vonets import DOMAIN
 from custom_components.vonets.api import VonetsClient
@@ -135,6 +137,36 @@ async def test_reload_code_replaces_the_modules(hass, aioclient_mock, entry):
         for name in [n for n in sys.modules if n == PACKAGE or n.startswith(PACKAGE + ".")]:
             del sys.modules[name]
         sys.modules.update(old)
+
+
+async def test_reload_code_refreshes_the_integration_record(hass, aioclient_mock, entry):
+    mock_bridge(aioclient_mock)
+    assert await _setup(hass, entry)
+    old_record = hass.data[DATA_INTEGRATIONS][DOMAIN]
+    old = {n: m for n, m in sys.modules.items() if n == PACKAGE or n.startswith(PACKAGE + ".")}
+    try:
+        with patch(f"{PACKAGE}.async_invalidate_translations") as invalidate:
+            await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+        invalidate.assert_called_once_with(hass, {DOMAIN})
+        assert hass.data[DATA_INTEGRATIONS][DOMAIN] is not old_record
+        assert await async_get_integration(hass, DOMAIN) is hass.data[DATA_INTEGRATIONS][DOMAIN]
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
+        for name in [n for n in sys.modules if n == PACKAGE or n.startswith(PACKAGE + ".")]:
+            del sys.modules[name]
+        sys.modules.update(old)
+
+
+async def test_reload_code_refuses_when_the_domain_is_not_rescanned(hass, aioclient_mock, entry):
+    mock_bridge(aioclient_mock)
+    assert await _setup(hass, entry)
+    try:
+        with patch(f"{PACKAGE}.async_get_custom_components", return_value={}):
+            with pytest.raises(HomeAssistantError, match="does not accept the files"):
+                await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+        assert entry.state is ConfigEntryState.LOADED  # nothing was unloaded
+    finally:
+        await hass.config_entries.async_unload(entry.entry_id)
 
 
 def test_marketplace_restart_cleanup_matches_only_the_running_version(hass, monkeypatch):
